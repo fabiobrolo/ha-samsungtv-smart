@@ -157,7 +157,70 @@ MIN_TIME_BETWEEN_ST_UPDATE = timedelta(seconds=5)
 ST_API_KEY_UPDATE_INTERVAL = timedelta(minutes=30)
 SCAN_INTERVAL = timedelta(seconds=15)
 
+APPS_DUMP_FILE = "samsung_apps_dump.json"
+
+DEFAULT_APPS_DUMP: dict[str, str] = {
+    "YouTube": "111299001912/9Ur5IzDKqV.TizenYouTube",
+    "Netflix": "11101200001/RN1MCdNq8t.Netflix",
+    "Prime Video": "3201512006785/org.tizen.ignition",
+    "Disney+": "3201901017640/MCmYXNxgcu.DisneyPlus",
+    "Globoplay": "3201608010419/bF1r982pS3.Globoplay",
+    "Max": "3201601007625/9Ur5IzDKqV.Max",
+    "Jellyfin": "rTn6ClEurC.Jellyfin",
+    "Paramount+": "3202110025305/rJyOSqC6Up.PPlusIntl",
+    "Spotify": "3201606009684/rJeHak5zRg.Spotify",
+    "Plex": "3201512006963/kIciSQlYEM.plex",
+    "Apple TV": "3201807016597/org.tizen.apple-tv",
+    "Internet": "org.tizen.browser",
+}
+
 _LOGGER = logging.getLogger(__name__)
+
+
+def _write_apps_dump(dump_file: str, data: dict[str, str]) -> None:
+    """Write apps dump file in executor."""
+    try:
+        with open(dump_file, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+    except Exception as exc:  # pylint: disable=broad-except
+        _LOGGER.debug("Failed writing %s: %s", dump_file, exc)
+
+
+def _load_or_init_apps_dump(dump_file: str) -> dict[str, str]:
+    """Load apps dump file or initialize it with defaults in executor."""
+    app_list: dict[str, str] = {}
+    if os.path.exists(dump_file):
+        try:
+            with open(dump_file, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    app_list = loaded
+        except Exception as exc:  # pylint: disable=broad-except
+            _LOGGER.debug("Error loading %s: %s", dump_file, exc)
+
+    if not app_list:
+        app_list = dict(DEFAULT_APPS_DUMP)
+        _write_apps_dump(dump_file, app_list)
+
+    return app_list
+
+
+def _merge_apps_dump(dump_file: str, app_name: str, app_id: str) -> None:
+    """Merge a discovered app into the dump file in executor."""
+    try:
+        curr_dump: dict[str, str] = {}
+        if os.path.exists(dump_file):
+            with open(dump_file, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    curr_dump = loaded
+        if curr_dump.get(app_name) == app_id:
+            return
+        curr_dump[app_name] = app_id
+        with open(dump_file, "w", encoding="utf-8") as f:
+            json.dump(curr_dump, f, indent=2, ensure_ascii=False)
+    except Exception as exc:  # pylint: disable=broad-except
+        _LOGGER.debug("Failed updating %s: %s", dump_file, exc)
 
 
 async def async_setup_entry(
@@ -168,9 +231,16 @@ async def async_setup_entry(
     # session used by aiohttp
     session = async_get_clientsession(hass)
     local_logo_path = hass.data[DOMAIN].get(LOCAL_LOGO_PATH)
-    config = hass.data[DOMAIN][entry.entry_id][DATA_CFG]
+    entry_data = hass.data[DOMAIN][entry.entry_id]
+    config = entry_data[DATA_CFG]
 
     logo_file = hass.config.path(STORAGE_DIR, f"{DOMAIN}_logo_paths")
+    dump_file = hass.config.path(APPS_DUMP_FILE)
+    dump_apps = None
+    if not entry_data[DATA_OPTIONS].get(CONF_APP_LIST):
+        dump_apps = await hass.async_add_executor_job(
+            _load_or_init_apps_dump, dump_file
+        )
 
     def update_token_func(token: str, token_key: str) -> None:
         """Update config entry with the new token."""
@@ -183,11 +253,13 @@ async def async_setup_entry(
             SamsungTVDevice(
                 config,
                 entry.entry_id,
-                hass.data[DOMAIN][entry.entry_id],
+                entry_data,
                 session,
                 update_token_func,
                 logo_file,
                 local_logo_path,
+                dump_file,
+                dump_apps,
             )
         ],
         True,
@@ -246,6 +318,8 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
         update_token_func: Callable[[str, str], None],
         logo_file: str,
         local_logo_path: str | None,
+        dump_file: str | None = None,
+        dump_apps: dict[str, str] | None = None,
     ) -> None:
         """Initialize the Samsung device."""
 
@@ -290,6 +364,9 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
         self._default_source_used = False
         self._source_list = None
         self._dump_apps = True
+        self._dump_file = dump_file or f"/config/{APPS_DUMP_FILE}"
+        self._dump_apps_cache: dict[str, str] = dict(dump_apps) if dump_apps else {}
+        self._last_dumped_apps: dict[str, str] | None = None
         self._app_list = None
         self._app_list_st = None
         self._channel_list = None
@@ -396,7 +473,7 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
         # this will update config options when changed
         self.async_on_remove(
             async_dispatcher_connect(
-                self.hass, SIGNAL_CONFIG_ENTITY, self._update_config_options
+                self.hass, SIGNAL_CONFIG_ENTITY, self._async_update_config_options
             )
         )
 
@@ -454,34 +531,7 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
         # load apps list
         app_list = self._get_option(CONF_APP_LIST, {})
         if not app_list:
-            dump_file = "/config/samsung_apps_dump.json"
-            if os.path.exists(dump_file):
-                try:
-                    with open(dump_file, "r", encoding="utf-8") as f:
-                        app_list = json.load(f)
-                except Exception as exc:  # pylint: disable=broad-except
-                    _LOGGER.debug("Error loading %s: %s", dump_file, exc)
-
-        if not app_list:
-            app_list = {
-                "YouTube": "111299001912/9Ur5IzDKqV.TizenYouTube",
-                "Netflix": "11101200001/RN1MCdNq8t.Netflix",
-                "Prime Video": "3201512006785/org.tizen.ignition",
-                "Disney+": "3201901017640/MCmYXNxgcu.DisneyPlus",
-                "Globoplay": "3201608010419/bF1r982pS3.Globoplay",
-                "Max": "3201601007625/9Ur5IzDKqV.Max",
-                "Jellyfin": "rTn6ClEurC.Jellyfin",
-                "Paramount+": "3202110025305/rJyOSqC6Up.PPlusIntl",
-                "Spotify": "3201606009684/rJeHak5zRg.Spotify",
-                "Plex": "3201512006963/kIciSQlYEM.plex",
-                "Apple TV": "3201807016597/org.tizen.apple-tv",
-                "Internet": "org.tizen.browser",
-            }
-            try:
-                with open("/config/samsung_apps_dump.json", "w", encoding="utf-8") as f:
-                    json.dump(app_list, f, indent=2, ensure_ascii=False)
-            except Exception as exc:  # pylint: disable=broad-except
-                _LOGGER.debug("Failed writing initial /config/samsung_apps_dump.json: %s", exc)
+            app_list = self._dump_apps_cache or dict(DEFAULT_APPS_DUMP)
 
         if app_list:
             double_list = self._split_app_list(app_list)
@@ -493,6 +543,14 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
 
         # load channels list
         self._channel_list = self._get_option(CONF_CHANNEL_LIST, {})
+
+    async def _async_update_config_options(self):
+        """Reload apps dump off the event loop when needed, then update options."""
+        if not self._get_option(CONF_APP_LIST, {}):
+            self._dump_apps_cache = await self.hass.async_add_executor_job(
+                _load_or_init_apps_dump, self._dump_file
+            )
+        self._update_config_options(False)
 
     @callback
     def _update_config_options(self, first_load=False):
@@ -650,6 +708,13 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
             self._source_list = st_source_list
             self._default_source_used = False
 
+    def _safe_request_apps_list(self) -> None:
+        """Request installed apps list in executor."""
+        try:
+            self._ws._request_apps_list()  # pylint: disable=protected-access
+        except Exception as exc:  # pylint: disable=broad-except
+            _LOGGER.debug("Failed requesting installed apps list: %s", exc)
+
     def _gen_installed_app_list(self):
         """Get apps installed on TV."""
 
@@ -658,8 +723,8 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
 
         app_list = self._ws.installed_app
         if not app_list:
-            if self._ws.is_connected:
-                self._ws._request_apps_list()
+            if self._ws.is_connected and self.hass:
+                self.hass.async_add_executor_job(self._safe_request_apps_list)
             if self._app_list is not None:
                 return
 
@@ -693,12 +758,13 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
                 except Exception:  # pylint: disable=broad-except
                     pass
 
-        if dump_app_list:
-            try:
-                with open("/config/samsung_apps_dump.json", "w", encoding="utf-8") as f:
-                    json.dump(dump_app_list, f, indent=2, ensure_ascii=False)
-            except Exception as exc:  # pylint: disable=broad-except
-                _LOGGER.debug("Failed writing /config/samsung_apps_dump.json: %s", exc)
+        if dump_app_list and dump_app_list != self._last_dumped_apps:
+            self._last_dumped_apps = dict(dump_app_list)
+            self._dump_apps_cache = dict(dump_app_list)
+            if self.hass:
+                self.hass.async_add_executor_job(
+                    _write_apps_dump, self._dump_file, dict(dump_app_list)
+                )
 
         if self._app_list is None:
             self._app_list = filtered_app_list
@@ -714,21 +780,20 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
 
         if self._st and self._st.channel_name and self._running_app != DEFAULT_APP:
             run_id = self._st.channel_name
-            if self._app_list and run_id not in self._app_list.values():
+            known_st_ids = self._app_list_st.values() if self._app_list_st else ()
+            if (
+                self._app_list
+                and run_id not in self._app_list.values()
+                and run_id not in known_st_ids
+            ):
                 app_name = run_id.split(".")[-1] if "." in run_id else run_id
                 self._app_list[app_name] = run_id
                 self._app_list_st[app_name] = run_id
-                try:
-                    dump_file = "/config/samsung_apps_dump.json"
-                    curr_dump = {}
-                    if os.path.exists(dump_file):
-                        with open(dump_file, "r", encoding="utf-8") as f:
-                            curr_dump = json.load(f)
-                    curr_dump[app_name] = run_id
-                    with open(dump_file, "w", encoding="utf-8") as f:
-                        json.dump(curr_dump, f, indent=2, ensure_ascii=False)
-                except Exception:  # pylint: disable=broad-except
-                    pass
+                self._dump_apps_cache[app_name] = run_id
+                if self.hass:
+                    self.hass.async_add_executor_job(
+                        _merge_apps_dump, self._dump_file, app_name, run_id
+                    )
 
     def _get_source(self):
         """Return the current input source."""
