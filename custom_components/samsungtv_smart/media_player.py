@@ -159,21 +159,6 @@ SCAN_INTERVAL = timedelta(seconds=15)
 
 APPS_DUMP_FILE = "samsung_apps_dump.json"
 
-DEFAULT_APPS_DUMP: dict[str, str] = {
-    "YouTube": "111299001912/9Ur5IzDKqV.TizenYouTube",
-    "Netflix": "11101200001/RN1MCdNq8t.Netflix",
-    "Prime Video": "3201512006785/org.tizen.ignition",
-    "Disney+": "3201901017640/MCmYXNxgcu.DisneyPlus",
-    "Globoplay": "3201608010419/bF1r982pS3.Globoplay",
-    "Max": "3201601007625/9Ur5IzDKqV.Max",
-    "Jellyfin": "rTn6ClEurC.Jellyfin",
-    "Paramount+": "3202110025305/rJyOSqC6Up.PPlusIntl",
-    "Spotify": "3201606009684/rJeHak5zRg.Spotify",
-    "Plex": "3201512006963/kIciSQlYEM.plex",
-    "Apple TV": "3201807016597/org.tizen.apple-tv",
-    "Internet": "org.tizen.browser",
-}
-
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -186,23 +171,18 @@ def _write_apps_dump(dump_file: str, data: dict[str, str]) -> None:
         _LOGGER.debug("Failed writing %s: %s", dump_file, exc)
 
 
-def _load_or_init_apps_dump(dump_file: str) -> dict[str, str]:
-    """Load apps dump file or initialize it with defaults in executor."""
-    app_list: dict[str, str] = {}
-    if os.path.exists(dump_file):
-        try:
-            with open(dump_file, "r", encoding="utf-8") as f:
-                loaded = json.load(f)
-                if isinstance(loaded, dict):
-                    app_list = loaded
-        except Exception as exc:  # pylint: disable=broad-except
-            _LOGGER.debug("Error loading %s: %s", dump_file, exc)
-
-    if not app_list:
-        app_list = dict(DEFAULT_APPS_DUMP)
-        _write_apps_dump(dump_file, app_list)
-
-    return app_list
+def _load_apps_dump(dump_file: str) -> dict[str, str]:
+    """Load persisted dynamic apps dump file in executor."""
+    if not os.path.exists(dump_file):
+        return {}
+    try:
+        with open(dump_file, "r", encoding="utf-8") as f:
+            loaded = json.load(f)
+            if isinstance(loaded, dict):
+                return loaded
+    except Exception as exc:  # pylint: disable=broad-except
+        _LOGGER.debug("Error loading %s: %s", dump_file, exc)
+    return {}
 
 
 def _merge_apps_dump(dump_file: str, app_name: str, app_id: str) -> None:
@@ -238,9 +218,7 @@ async def async_setup_entry(
     dump_file = hass.config.path(APPS_DUMP_FILE)
     dump_apps = None
     if not entry_data[DATA_OPTIONS].get(CONF_APP_LIST):
-        dump_apps = await hass.async_add_executor_job(
-            _load_or_init_apps_dump, dump_file
-        )
+        dump_apps = await hass.async_add_executor_job(_load_apps_dump, dump_file)
 
     def update_token_func(token: str, token_key: str) -> None:
         """Update config entry with the new token."""
@@ -531,7 +509,7 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
         # load apps list
         app_list = self._get_option(CONF_APP_LIST, {})
         if not app_list:
-            app_list = self._dump_apps_cache or dict(DEFAULT_APPS_DUMP)
+            app_list = self._dump_apps_cache
 
         if app_list:
             double_list = self._split_app_list(app_list)
@@ -548,7 +526,7 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
         """Reload apps dump off the event loop when needed, then update options."""
         if not self._get_option(CONF_APP_LIST, {}):
             self._dump_apps_cache = await self.hass.async_add_executor_job(
-                _load_or_init_apps_dump, self._dump_file
+                _load_apps_dump, self._dump_file
             )
         self._update_config_options(False)
 
@@ -715,18 +693,57 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
         except Exception as exc:  # pylint: disable=broad-except
             _LOGGER.debug("Failed requesting installed apps list: %s", exc)
 
+    def _discover_st_running_app(self) -> None:
+        """Dynamically discover and persist running app reported by SmartThings."""
+        if (
+            not self._st
+            or self._st.state != STStatus.STATE_ON
+            or self._st.channel
+            or not self._st.channel_name
+            or self._get_option(CONF_APP_LIST, {})
+        ):
+            return
+
+        run_id = self._st.channel_name
+        is_app_id = (
+            "." in run_id
+            or (run_id.isdigit() and len(run_id) >= 10)
+            or self._st.source not in ["digitalTv", "TV"]
+        )
+        if not is_app_id:
+            return
+
+        known_ids = self._app_list.values() if self._app_list else ()
+        known_st_ids = self._app_list_st.values() if self._app_list_st else ()
+        if run_id in known_ids or run_id in known_st_ids:
+            return
+
+        app_name = run_id.split(".")[-1] if "." in run_id else run_id
+        if self._app_list is None:
+            self._app_list = {}
+        if self._app_list_st is None:
+            self._app_list_st = {}
+        self._app_list[app_name] = run_id
+        self._app_list_st[app_name] = run_id
+        self._dump_apps_cache[app_name] = run_id
+        if self.hass:
+            self.hass.async_add_executor_job(
+                _merge_apps_dump, self._dump_file, app_name, run_id
+            )
+
     def _gen_installed_app_list(self):
         """Get apps installed on TV."""
 
         if self._dump_apps:
             self._dump_apps = self._get_option(CONF_DUMP_APPS, False)
 
+        self._discover_st_running_app()
+
         app_list = self._ws.installed_app
         if not app_list:
             if self._ws.is_connected and self.hass:
                 self.hass.async_add_executor_job(self._safe_request_apps_list)
-            if self._app_list is not None:
-                return
+            return
 
         app_load_method = AppLoadMethod(
             self._get_option(CONF_APP_LOAD_METHOD, AppLoadMethod.All.value)
@@ -736,27 +753,26 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
         filtered_app_list = {}
         filtered_app_list_st = {}
         dump_app_list = {}
-        if app_list:
-            for app in app_list.values():
-                try:
-                    app_name = app.app_name
-                    app_id = app.app_id
-                    def_app_id, st_app_id, _ = _get_default_app_info(app_id)
-                    # app_list is automatically created only with apps in hard coded short
-                    # list (STD_APP_LIST). Other available apps are dumped in a file that
-                    # can be used to create a custom list.
-                    # This is to avoid unuseful long list that can impact performance
-                    if app_load_method != AppLoadMethod.NotLoad:
-                        if def_app_id or app_load_method == AppLoadMethod.All:
-                            filtered_app_list[app_name] = app_id
-                            filtered_app_list_st[app_name] = st_app_id or app_id
+        for app in app_list.values():
+            try:
+                app_name = app.app_name
+                app_id = app.app_id
+                def_app_id, st_app_id, _ = _get_default_app_info(app_id)
+                # app_list is automatically created only with apps in hard coded short
+                # list (STD_APP_LIST). Other available apps are dumped in a file that
+                # can be used to create a custom list.
+                # This is to avoid unuseful long list that can impact performance
+                if app_load_method != AppLoadMethod.NotLoad:
+                    if def_app_id or app_load_method == AppLoadMethod.All:
+                        filtered_app_list[app_name] = app_id
+                        filtered_app_list_st[app_name] = st_app_id or app_id
 
-                    dump_app_list[app_name] = (
-                        app_id + ST_APP_SEPARATOR + st_app_id if st_app_id else app_id
-                    )
+                dump_app_list[app_name] = (
+                    app_id + ST_APP_SEPARATOR + st_app_id if st_app_id else app_id
+                )
 
-                except Exception:  # pylint: disable=broad-except
-                    pass
+            except Exception:  # pylint: disable=broad-except
+                pass
 
         if dump_app_list and dump_app_list != self._last_dumped_apps:
             self._last_dumped_apps = dict(dump_app_list)
@@ -766,7 +782,7 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
                     _write_apps_dump, self._dump_file, dict(dump_app_list)
                 )
 
-        if self._app_list is None:
+        if not self._app_list and not self._get_option(CONF_APP_LIST, {}):
             self._app_list = filtered_app_list
             self._app_list_st = filtered_app_list_st
 
@@ -777,23 +793,6 @@ class SamsungTVDevice(SamsungTVEntity, MediaPlayerEntity):
                 dump_app_list,
             )
             self._dump_apps = False
-
-        if self._st and self._st.channel_name and self._running_app != DEFAULT_APP:
-            run_id = self._st.channel_name
-            known_st_ids = self._app_list_st.values() if self._app_list_st else ()
-            if (
-                self._app_list
-                and run_id not in self._app_list.values()
-                and run_id not in known_st_ids
-            ):
-                app_name = run_id.split(".")[-1] if "." in run_id else run_id
-                self._app_list[app_name] = run_id
-                self._app_list_st[app_name] = run_id
-                self._dump_apps_cache[app_name] = run_id
-                if self.hass:
-                    self.hass.async_add_executor_job(
-                        _merge_apps_dump, self._dump_file, app_name, run_id
-                    )
 
     def _get_source(self):
         """Return the current input source."""
